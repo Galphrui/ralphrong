@@ -19,6 +19,26 @@
   },
   "posts": [
     {
+      "title": "AOSP 旋编码器无响应问题",
+      "slug": "aosp-旋编码器无响应问题",
+      "date": "2026-11-17",
+      "createdAt": "2026-11-17T02:19:36.840Z",
+      "updatedAt": "2026-11-17T02:21:46.527Z",
+      "tags": [
+        "Android开发记录",
+        "AOSP",
+        "BUG总结",
+        "FrameWork"
+      ],
+      "visibility": "public",
+      "accessPassword": "",
+      "summary": "ASR dovelitec evb 设备的旋编码器硬件有输出，getevent 也能看到事件，但系统所有页面和列表对旋转操作没有任何响应，列表不会跟随滚动。",
+      "content": "# AOSP 旋编码器无响应问题复盘\n\n## 1. 问题\n\nASR `dovelitec_evb` 设备的旋编码器硬件有输出，`getevent` 也能看到事件，但系统所有页面和列表对旋转操作没有任何响应，列表不会跟随滚动。\n\n## 2. 现象\n\n设备端输入节点正常：\n\n```text\nadd device 1: /dev/input/event3\n  name: \"soc:rotary\"\n\n/dev/input/event3: EV_REL      REL_WHEEL        00000001\n/dev/input/event3: EV_SYN      SYN_REPORT       00000000\n/dev/input/event3: EV_REL      REL_WHEEL        ffffffff\n/dev/input/event3: EV_SYN      SYN_REPORT       00000000\n```\n\n设备能力也正常：\n\n```text\nN: Name=\"soc:rotary\"\nH: Handlers=event3\nB: EV=5\nB: REL=100\n```\n\n`B: EV=5` 表示 `EV_SYN | EV_REL`，`B: REL=100` 表示支持 `REL_WHEEL`。因此，问题不在驱动是否有输出，而在 Android 输入框架是否把该设备识别为可分发的旋编码器。\n\n设备端异常证据：\n\n```text\n/system/usr/idc/rotary.idc\n```\n\n存在，但 `dumpsys input` 中没有出现 `soc:rotary` 对应的 InputReader 设备记录，也没有 Rotary Encoder mapper。这说明 IDC 没有被加载。\n\n## 3. 根因\n\n真实问题点是：**IDC 配置文件安装名错误，导致 `device.type = rotaryEncoder` 没有生效**。\n\n设备名：\n\n```text\nsoc:rotary\n```\n\nAOSP 生成 IDC 查找路径时，会把设备名中的非法字符替换成 `_`。源码位置：\n\n```text\nframeworks/native/libs/input/InputDevice.cpp:40\nframeworks/native/libs/input/InputDevice.cpp:44\n```\n\n因此 Android 实际查找的是：\n\n```text\n/system/usr/idc/soc_rotary.idc\n```\n\n而当前系统安装的是：\n\n```text\n/system/usr/idc/rotary.idc\n```\n\n文件名不匹配，EventHub 没有加载到该配置文件，也就无法通过以下源码逻辑把设备标记为 rotary encoder：\n\n```text\nframeworks/native/services/inputflinger/EventHub.cpp:1235\nframeworks/native/services/inputflinger/EventHub.cpp:1236\n```\n\n没有 `INPUT_DEVICE_CLASS_ROTARY_ENCODER` 分类，InputReader 就不会创建旋编码器 mapper：\n\n```text\nframeworks/native/services/inputflinger/InputReader.cpp:536\nframeworks/native/services/inputflinger/InputReader.cpp:537\n```\n\n最终结果是驱动层的 `REL_WHEEL` 没有被转换成 Android 的：\n\n```text\nACTION_SCROLL\nAXIS_SCROLL\nSOURCE_ROTARY_ENCODER\n```\n\nAOSP 列表滚动依赖这些语义。例如：\n\n```text\nframeworks/base/core/java/android/widget/AbsListView.java:4215\nframeworks/base/core/java/android/widget/AbsListView.java:4216\n```\n\n所以所有列表和页面都无响应是必然结果。\n\n## 4. 完整链路\n\n### 正常链路\n\n```text\n硬件旋转\n  -> Linux input driver\n  -> /dev/input/event3\n  -> EV_REL / REL_WHEEL\n  -> EventHub\n  -> 加载匹配的 IDC\n  -> device.type = rotaryEncoder\n  -> INPUT_DEVICE_CLASS_ROTARY_ENCODER\n  -> RotaryEncoderInputMapper\n  -> ACTION_SCROLL + AXIS_SCROLL + SOURCE_ROTARY_ENCODER\n  -> ViewRootImpl / ScrollView / ListView\n  -> 页面或列表滚动\n```\n\n### 故障链路\n\n```text\n硬件旋转\n  -> Linux input driver\n  -> /dev/input/event3\n  -> EV_REL / REL_WHEEL\n  -> EventHub 查找 soc_rotary.idc\n  -> 实际只有 rotary.idc\n  -> 配置未加载\n  -> 没有 RotaryEncoderInputMapper\n  -> 没有 Android scroll motion event\n  -> 页面无响应\n```\n\n## 5. 解决方法\n\n修改产品配置，把 IDC 安装名改成设备名转换后的形式：\n\n```diff\n- device/asr/dovelite/dovelitec_evb/rotary.idc:system/usr/idc/rotary.idc\n+ device/asr/dovelite/dovelitec_evb/rotary.idc:system/usr/idc/soc_rotary.idc\n```\n\n同时补全旋编码器参数：\n\n```properties\ndevice.type = rotaryEncoder\ndevice.res = 1.0\ndevice.scalingFactor = 1.0\n```\n\n本次实际修改文件：\n\n```text\ndevice/asr/dovelite/dovelitec_evb/dovelitec_evb.mk\ndevice/asr/dovelite/dovelitec_evb/rotary.idc\n```\n\n## 6. 为什么这么做\n\n### 6.1 为什么必须叫 `soc_rotary.idc`\n\nAOSP 的 IDC 查找规则来自设备名。设备名中的 `:` 不是合法 IDC 文件名，会被替换为 `_`：\n\n```text\nsoc:rotary -> soc_rotary.idc\n```\n\n所以 `rotary.idc` 虽然内容正确，但文件名不会被 Android 匹配。\n\n### 6.2 为什么需要 `device.type = rotaryEncoder`\n\n`REL_WHEEL` 本身不足以让 AOSP 自动启用旋编码器 mapper。EventHub 必须通过 IDC 读到：\n\n```properties\ndevice.type = rotaryEncoder\n```\n\n才会给设备增加 rotary encoder class。\n\n### 6.3 为什么补 `device.res` 和 `device.scalingFactor`\n\n`RotaryEncoderInputMapper::populateDeviceInfo()` 会读取这两个参数。缺失时会警告并使用默认值。显式配置可以避免歧义：\n\n```text\ndevice.res = 1.0\ndevice.scalingFactor = 1.0\n```\n\n`device.scalingFactor` 会影响最终 `AXIS_SCROLL` 值：\n\n```text\nAXIS_SCROLL = REL_WHEEL * device.scalingFactor\n```\n\n如果旋转方向反了，后续可以把 `device.scalingFactor` 改成 `-1.0`；如果滚动过快或过慢，可以调整该值。\n\n## 7. 实际操作步骤\n\n### 7.1 确认硬件与驱动输出\n\n```bash\nadb shell getevent -l\n```\n\n确认能看到：\n\n```text\n/dev/input/event3: EV_REL REL_WHEEL 00000001\n/dev/input/event3: EV_REL REL_WHEEL ffffffff\n```\n\n`ffffffff` 是 `-1`，表示另一个方向。\n\n### 7.2 确认设备能力\n\n```bash\nadb shell getevent -pl\nadb shell cat /proc/bus/input/devices\n```\n\n重点确认：\n\n```text\nName=\"soc:rotary\"\nB: EV=5\nB: REL=100\n```\n\n### 7.3 确认当前产品\n\n```bash\nadb shell getprop ro.product.device\nadb shell getprop ro.product.name\nadb shell getprop ro.build.product\n```\n\n本次输出：\n\n```text\ndovelitec_evb\n```\n\n因此修改目标目录是：\n\n```text\ndevice/asr/dovelite/dovelitec_evb/\n```\n\n### 7.4 修改产品安装路径\n\n文件：\n\n```text\ndevice/asr/dovelite/dovelitec_evb/dovelitec_evb.mk\n```\n\n修改：\n\n```diff\nPRODUCT_COPY_FILES += \\\n-    device/asr/dovelite/dovelitec_evb/rotary.idc:system/usr/idc/rotary.idc \\\n+    device/asr/dovelite/dovelitec_evb/rotary.idc:system/usr/idc/soc_rotary.idc \\\n```\n\n### 7.5 修改 IDC 内容\n\n文件：\n\n```text\ndevice/asr/dovelite/dovelitec_evb/rotary.idc\n```\n\n内容：\n\n```properties\ndevice.type = rotaryEncoder\ndevice.res = 1.0\ndevice.scalingFactor = 1.0\n```\n\n源文件名可以继续叫 `rotary.idc`，关键是安装到 system 镜像后的目标名必须是 `soc_rotary.idc`。\n\n### 7.6 重新编译\n\n按当前产品正常编译 `dovelitec_evb`。本修复只涉及产品配置文件，不需要修改 framework 或 native 输入框架。\n\n### 7.7 烧录后验证\n\n检查文件：\n\n```bash\nadb shell ls -l /system/usr/idc/soc_rotary.idc\nadb shell cat /system/usr/idc/soc_rotary.idc\n```\n\n检查输入框架识别结果：\n\n```bash\nadb shell dumpsys input\n```\n\n应看到：\n\n```text\nDevice: soc:rotary\nConfigurationFile: /system/usr/idc/soc_rotary.idc\nSources: 0x00400000\nRotary Encoder Input Mapper:\n```\n\n其中：\n\n```text\n0x00400000 = SOURCE_ROTARY_ENCODER\n```\n\n再实际旋转编码器，确认列表可以滚动。\n\n## 8. 后续类似问题排查思路\n\n1. 先用 `getevent` 确认内核层是否有事件。\n2. 如果 `getevent` 正常，再看 `dumpsys input` 是否识别到设备。\n3. 重点看 `ConfigurationFile` 是否为空。\n4. 根据 `InputDevice.cpp` 的名称转换规则推导 IDC 文件名。\n5. 确认 IDC 中 `device.type` 是否正确。\n6. 确认 InputReader 是否创建对应 mapper。\n7. 最后才检查应用或 View 层是否处理对应 source 和 axis。\n\n核心判断：\n\n```text\ngetevent 有事件，只证明驱动正常；\ndumpsys input 有 mapper，才证明 Android 输入框架识别正常。\n```\n\n## 9. 读取对象：\n\n```text\nframeworks/native HEAD: 659ffa0d7515dc5214ee0739bd9a4ddca4b3671d\nframeworks/base   HEAD: 2fd4f4e309ea6aa7fd725c5473afe88c1339ec96\n```\n\n关键源码定位结果：\n\n```text\nframeworks/native/libs/input/InputDevice.cpp:40\nframeworks/native/libs/input/InputDevice.cpp:44\n\nframeworks/native/services/inputflinger/EventHub.cpp:1235\nframeworks/native/services/inputflinger/EventHub.cpp:1236\nframeworks/native/services/inputflinger/InputReader.cpp:536\nframeworks/native/services/inputflinger/InputReader.cpp:537\nframeworks/native/services/inputflinger/InputReader.cpp:2970\nframeworks/native/services/inputflinger/InputReader.cpp:2998\nframeworks/native/services/inputflinger/InputReader.cpp:3067\n\nframeworks/base/core/java/android/widget/AbsListView.java:4215\nframeworks/base/core/java/android/widget/AbsListView.java:4216\n```\n\n## 10. 结论\n\n本次问题不是编码器硬件损坏，也不是驱动没有输出，而是 Android 输入设备配置没有按设备名规则被加载。\n\n修复核心一句话：\n\n```text\n把 rotary.idc 安装为 soc_rotary.idc，并确保 device.type = rotaryEncoder。\n```",
+      "contentFormat": "markdown",
+      "readingMinutes": 12,
+      "attachments": []
+    },
+    {
       "title": "BCT3236 节点权限修复：从单域可用到所有应用可用",
       "slug": "bct3236-节点权限修复从单域可用到所有应用可用",
       "date": "2026-11-02",
@@ -3152,6 +3172,25 @@
     }
   ],
   "devLogs": [
+    {
+      "title": "2026-11-17 文章发布记录",
+      "slug": "auto-deploy-20261117022146-posts",
+      "date": "2026-11-17",
+      "createdAt": "2026-11-17T02:21:46.556Z",
+      "updatedAt": "2026-11-17T02:21:46.556Z",
+      "tags": [
+        "自动记录",
+        "部署",
+        "文章"
+      ],
+      "visibility": "public",
+      "accessPassword": "",
+      "summary": "自动记录 文章 模块的一次保存、发布、推送和上线流程。",
+      "content": "## 2026-11-17 文章发布记录\n\n## 1. 本次发布信息\n\n1. 发布时间：2026-11-17T02:21:46.556Z\n2. 发布模块：文章\n3. 数据文件：data/posts.json\n4. 发布方式：外网后台通过 Worker 写入 GitHub\n\n## 2. 后台操作步骤\n\n1. 打开后台 admin.html。\n2. 登录管理员账号。\n3. 点击顶部的“文章”模块入口。\n4. 确认本次新增或修改内容已经保存。\n5. 点击“保存并发布”。\n6. 等待后台状态栏提示正在等待公开博客上线。\n\n## 3. 本地维护时建议执行的命令\n\n进入项目目录：\n\n    cd /Users/galph/Documents/MyPersionWeb\n\n检查工作区：\n\n    git status --short\n\n前端构建：\n\n    ./node_modules/.bin/vite build\n\n后台脚本语法检查：\n\n    node --check admin.js\n    node --check local-admin-server.mjs\n    node --check worker/admin-worker.js\n\n## 4. GitHub 推送和上线检查\n\n如果是本地提交代码，按顺序执行：\n\n    git add .\n    git commit -m \"Update posts content\"\n    git push origin main\n\n然后打开 GitHub Actions：\n\n    https://github.com/Galphrui/ralphrong/actions\n\n确认最新的 Deploy to GitHub Pages 任务是绿色对勾。\n\n## 5. 前台确认方式\n\n部署成功后打开线上页面，并使用 Command + Shift + R 强制刷新。\n\n常用地址：\n\n    文章：https://galphrui.github.io/ralphrong/#posts\n    代码库：https://galphrui.github.io/ralphrong/#code\n    工具库：https://galphrui.github.io/ralphrong/#tools\n    开发日志：https://galphrui.github.io/ralphrong/#devlogs\n\n## 6. 失败时先排查\n\n1. GitHub Actions 是否红叉。\n2. data/posts.json 是否已经更新。\n3. 浏览器是否需要强制刷新。\n4. 如果是附件问题，检查 public-assets/tools 目录是否有文件。\n5. 如果是页面空白，先执行本地构建命令查看报错。\n\n## 7. 本次结果\n\n本次发布流程已经提交。最终是否上线，以后台状态栏、GitHub Actions 绿色对勾、线上页面刷新后的内容为准。",
+      "contentFormat": "markdown",
+      "readingMinutes": 3,
+      "attachments": []
+    },
     {
       "title": "2026-11-02 代码库发布记录",
       "slug": "auto-deploy-20261102060308-code",
