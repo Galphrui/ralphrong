@@ -71,6 +71,7 @@ let RaLocalDataSaveTimer = 0;
 const RaEls = {
   adminShell: document.querySelector("#RaAdminShell"),
   logout: document.querySelector("#RaLogoutButton"),
+  nasSync: document.querySelector("#RaNasSyncButton"),
   tabButtons: document.querySelectorAll("[data-ra-admin-tab]"),
   tabPanels: document.querySelectorAll("[data-ra-admin-panel]"),
   accountsNavLink: document.querySelector("#RaAccountsNavLink"),
@@ -4407,3 +4408,35 @@ RaEls.accountList.addEventListener("click", (event) => {
   RaEls.accountUser.value = item.dataset.raaccount;
 });
 RaEls.logout.addEventListener("click", logoutAdmin);
+
+/* ---------- 与 NAS 博客同步 ---------- */
+// NAS 端提供 requestSyncFromGithub：只写入触发标记，真正的双向同步由 NAS 定时任务
+// 在 1 分钟内执行（NAS 需把 https://galphrui.github.io 加入 CORS 白名单）。
+const RA_NAS_BLOG_ORIGIN = "https://crossdesk-nas.tail17f146.ts.net";
+let RaNasSyncBusy = false;
+async function syncWithNas() {
+  if (RaNasSyncBusy) return;
+  RaNasSyncBusy = true;
+  const button = RaEls.nasSync;
+  if (button) button.disabled = true;
+  setDeployStatus("正在通知 NAS 同步…");
+  try {
+    const response = await fetch(`${RA_NAS_BLOG_ORIGIN}/actions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "requestSyncFromGithub", args: {} }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result?.message || `HTTP ${response.status}`);
+    const pending = !!result.pending;
+    setDeployStatus(pending
+      ? "NAS 已有一次同步在排队，稍后自动完成。"
+      : "已通知 NAS：约 1 分钟内完成双向同步，NAS 博客刷新即可看到 GitHub 这边的改动。");
+  } catch (error) {
+    setDeployStatus(`NAS 同步请求失败：${error.message}（NAS 博客需在线，且已把本站加入 CORS 白名单）`);
+  } finally {
+    RaNasSyncBusy = false;
+    if (button) button.disabled = false;
+  }
+}
+if (RaEls.nasSync) RaEls.nasSync.addEventListener("click", syncWithNas);

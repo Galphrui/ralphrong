@@ -11,7 +11,7 @@
     <script>
       document.documentElement.dataset.adminUiStyle = localStorage.getItem("RaAdminUiStyle") || "studio";
     </script>
-    <link rel="stylesheet" href="./styles.css?v=ra-20260925-admin-studio" />
+    <link rel="stylesheet" href="./styles.css?v=ra-20261119-post-list" />
   </head>
   <body class="RaPage RaAdminPage RaAuthPending">
     <header class="RaTopbar">
@@ -37,6 +37,8 @@
           <button class="RaTabButton" type="button" data-ra-admin-tab="accounts" id="RaAccountsNavLink">账号</button>
           <button class="RaTabButton" type="button" data-ra-admin-tab="settings">仓库</button>
         </div>
+        <button id="RaNasSyncButton" class="RaNavButton" type="button"
+          title="把 GitHub 这边的文章、代码库、工具库同步到 NAS 博客，并拉取 NAS 上的新文章">与 NAS 同步</button>
         <button id="RaLogoutButton" class="RaNavButton" type="button">退出</button>
       </nav>
     </header>
@@ -65,7 +67,7 @@
               <h2>文章列表</h2>
               <span id="RaPostCountText" class="RaCountText"></span>
             </div>
-            <div class="RaList" id="RaAdminPostList"></div>
+            <div class="RaList" id="RaAdminPostList" role="region" aria-label="文章列表" tabindex="0"></div>
           </aside>
 
           <section class="RaPanel" id="RaEditorPanel">
@@ -843,6 +845,6 @@
     </main>
 
     <script src="./admin-config.js?v=ra-20260703-2"></script>
-    <script src="./admin.js?v=ra-20260925-visibility-studio"></script>
+    <script src="./admin.js?v=ra-20261223-nas-sync"></script>
   </body>
 </html>
