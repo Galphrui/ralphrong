@@ -2690,6 +2690,23 @@
   ],
   "repositories": [
     {
+      "id": "git提交文件根据commit导出修改点",
+      "name": "git提交文件根据commit导出修改点",
+      "fileName": "commit_detail.py",
+      "description": "在 Git 仓库中运行，根据一个或多个 Commit ID，找出这些提交涉及的文件，然后把“当前工作区”中这些文件复制到指定导出目录，并保留它们在仓库中的相对路径。",
+      "language": "Python",
+      "tags": [
+        "工具",
+        "Python"
+      ],
+      "url": "",
+      "sourcePath": "",
+      "updatedAt": "2026-12-25",
+      "snippet": "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n\"\"\"Export current working-tree files touched by one or more Git commits.\n\nUsage:\n    python3 commit_detail.py COMMIT1 [COMMIT2 ...] [OUTPUT_DIR]\n    python3 commit_detail.py COMMIT1 [COMMIT2 ...] --output OUTPUT_DIR\n\nIf OUTPUT_DIR is omitted, a timestamped directory is created next to the repo.\n\"\"\"\n\nimport argparse\nimport datetime\nimport os\nfrom pathlib import Path\nimport re\nimport shutil\nimport subprocess\nimport sys\n\n\nHASH_LIKE = re.compile(r\"^[0-9a-fA-F]{7,40}$\")\n\n\ndef git(repo, *args):\n    return subprocess.run(\n        [\"git\", \"-C\", str(repo), *args],\n        stdout=subprocess.PIPE,\n        stderr=subprocess.PIPE,\n        check=False,\n    )\n\n\ndef commit_exists(repo, value):\n    result = git(repo, \"rev-parse\", \"--verify\", \"--quiet\", \"--end-of-options\", value + \"^{commit}\")\n    return result.returncode == 0\n\n\ndef fail(message):\n    print(\"错误: \" + message, file=sys.stderr)\n    sys.exit(1)\n\n\ndef is_within(child, parent):\n    try:\n        child.relative_to(parent)\n        return True\n    except ValueError:\n        return False\n\n\ndef main():\n    parser = argparse.ArgumentParser(\n        description=\"提取指定 Git 提交涉及的文件，复制当前工作区版本并保留仓库相对路径。\",\n        epilog=(\"示例: python3 commit_detail.py abc1234 def5678 /tmp/export\\n\"\n                \"      python3 commit_detail.py abc1234 def5678 --output /tmp/export\"),\n        formatter_class=argparse.RawDescriptionHelpFormatter,\n    )\n    parser.add_argument(\"items\", nargs=\"+\", metavar=\"COMMIT_ID [OUTPUT_DIR]\", help=\"一个或多个 Commit ID；最后可加输出目录\")\n    parser.add_argument(\"-o\", \"--output\", metavar=\"DIR\", help=\"指定导出目录（推荐，避免和 Commit ID 混淆）\")\n    args = parser.parse_args()\n\n    repo_result = subprocess.run(\n        [\"git\", \"rev-parse\", \"--show-toplevel\"], stdout=subprocess.PIPE,\n        stderr=subprocess.PIPE, check=False,\n    )\n    if repo_result.returncode != 0:\n        fail(\"请在 Git 仓库目录中运行此脚本。\")\n\n    repo = Path(os.fsdecode(repo_result.stdout.strip())).resolve()\n    items = list(args.items)\n    output_arg = args.output\n\n    # A trailing positional path is accepted when it is not a valid commit.\n    # Hash-shaped typos should be rejected as invalid commit IDs, not treated as paths.\n    if output_arg is None and len(items) >= 2:\n        last = items[-1]\n        if not commit_exists(repo, last) and not HASH_LIKE.fullmatch(last):\n            output_arg = items.pop()\n\n    for commit in items:\n        if not commit_exists(repo, commit):\n            fail(\"找不到有效的 Commit: \" + commit)\n\n    if output_arg is None:\n        timestamp = datetime.datetime.now().strftime(\"%Y%m%d_%H%M%S\")\n        output = repo.parent / (\"git_export_\" + timestamp)\n        suffix = 1\n        while output.exists() or output.is_symlink():\n            output = repo.parent / (\"git_export_\" + timestamp + \"_\" + str(suffix))\n            suffix += 1\n    else:\n        output = Path(output_arg).expanduser()\n        if not output.is_absolute():\n            output = Path.cwd() / output\n        output = output.resolve()\n\n    if output == repo:\n        fail(\"输出目录不能是 Git 仓库根目录，以免直接覆盖项目文件。\")\n\n    files = set()\n    for commit in items:\n        # -m handles merge commits by diffing each parent; --no-renames\n        # collects both old and new path when a file is renamed.\n        result = git(repo, \"diff-tree\", \"--root\", \"-m\", \"-r\", \"--no-commit-id\",\n                     \"--no-renames\", \"--name-only\", \"-z\", commit)\n        if result.returncode != 0:\n            fail(\"读取提交 %s 失败: %s\" % (commit, os.fsdecode(result.stderr).strip()))\n        for raw in result.stdout.split(b\"\\0\"):\n            if raw:\n                files.add(os.fsdecode(raw))\n\n    if not files:\n        print(\"指定提交未涉及可提取的文件。\")\n        return\n\n    output.mkdir(parents=True, exist_ok=True)\n    copied = 0\n    skipped = 0\n    for rel in sorted(files):\n        # Git paths are repository-relative; do not allow traversal.\n        rel_path = Path(rel)\n        if rel_path.is_absolute() or \"..\" in rel_path.parts:\n            print(\"[跳过不安全路径] \" + rel)\n            skipped += 1\n            continue\n        src = repo / rel_path\n        dest = output / rel_path\n\n        # Do not follow an arbitrary symlink directory out of the repository.\n        if not is_within(src.resolve(), repo):\n            print(\"[跳过仓库外路径] \" + rel)\n            skipped += 1\n            continue\n        # In case output is inside repository, avoid copying a file onto itself.\n        if src == dest:\n            print(\"[跳过源文件与目标相同] \" + rel)\n            skipped += 1\n            continue\n        if not src.is_file() and not src.is_symlink():\n            print(\"[跳过已删除/不存在] \" + rel)\n            skipped += 1\n            continue\n        if src.is_symlink() and not src.exists():\n            # Broken symlinks are still valid tracked working-tree contents.\n            pass\n        elif not src.is_file():\n            print(\"[跳过非普通文件] \" + rel)\n            skipped += 1\n            continue\n\n        dest.parent.mkdir(parents=True, exist_ok=True)\n        # Safely replace a pre-existing symlink; do not follow it.\n        if dest.is_symlink() or dest.is_file():\n            dest.unlink()\n        elif dest.exists():\n            print(\"[跳过目标位置是目录] \" + rel)\n            skipped += 1\n            continue\n        if src.is_symlink():\n            dest.symlink_to(os.readlink(src))\n        else:\n            shutil.copy2(src, dest)\n        copied += 1\n        print(\"[已复制] \" + rel)\n\n    print(\"\\n导出目录: \" + str(output))\n    print(\"涉及文件: %d | 已复制: %d | 已跳过: %d\" % (len(files), copied, skipped))\n    print(\"提示: 复制的是当前工作区的完整文件，不是 Commit 当时的版本或仅差异部分。\")\n    if skipped:\n        print(\"注意: 有文件未导出（如当前已删除、重命名或无法复制），请查看上方记录。\")\n\n\nif __name__ == \"__main__\":\n    try:\n        main()\n    except (OSError, shutil.Error) as exc:\n        fail(\"文件操作失败: \" + str(exc))\n",
+      "notes": "",
+      "attachments": []
+    },
+    {
       "id": "源码控制管理更新记录备份操作",
       "name": "源码控制管理更新记录备份操作",
       "fileName": "cp_custom.sh",
@@ -3172,6 +3189,25 @@
     }
   ],
   "devLogs": [
+    {
+      "title": "2026-12-25 代码库发布记录",
+      "slug": "auto-deploy-20261225020240-code",
+      "date": "2026-12-25",
+      "createdAt": "2026-12-25T02:02:40.189Z",
+      "updatedAt": "2026-12-25T02:02:40.189Z",
+      "tags": [
+        "自动记录",
+        "部署",
+        "代码库"
+      ],
+      "visibility": "public",
+      "accessPassword": "",
+      "summary": "自动记录 代码库 模块的一次保存、发布、推送和上线流程。",
+      "content": "## 2026-12-25 代码库发布记录\n\n## 1. 本次发布信息\n\n1. 发布时间：2026-12-25T02:02:40.189Z\n2. 发布模块：代码库\n3. 数据文件：data/posts.json\n4. 发布方式：外网后台通过 Worker 写入 GitHub\n\n## 2. 后台操作步骤\n\n1. 打开后台 admin.html。\n2. 登录管理员账号。\n3. 点击顶部的“代码库”模块入口。\n4. 确认本次新增或修改内容已经保存。\n5. 点击“保存并发布”。\n6. 等待后台状态栏提示正在等待公开博客上线。\n\n## 3. 本地维护时建议执行的命令\n\n进入项目目录：\n\n    cd /Users/galph/Documents/MyPersionWeb\n\n检查工作区：\n\n    git status --short\n\n前端构建：\n\n    ./node_modules/.bin/vite build\n\n后台脚本语法检查：\n\n    node --check admin.js\n    node --check local-admin-server.mjs\n    node --check worker/admin-worker.js\n\n## 4. GitHub 推送和上线检查\n\n如果是本地提交代码，按顺序执行：\n\n    git add .\n    git commit -m \"Update code content\"\n    git push origin main\n\n然后打开 GitHub Actions：\n\n    https://github.com/Galphrui/ralphrong/actions\n\n确认最新的 Deploy to GitHub Pages 任务是绿色对勾。\n\n## 5. 前台确认方式\n\n部署成功后打开线上页面，并使用 Command + Shift + R 强制刷新。\n\n常用地址：\n\n    文章：https://galphrui.github.io/ralphrong/#posts\n    代码库：https://galphrui.github.io/ralphrong/#code\n    工具库：https://galphrui.github.io/ralphrong/#tools\n    开发日志：https://galphrui.github.io/ralphrong/#devlogs\n\n## 6. 失败时先排查\n\n1. GitHub Actions 是否红叉。\n2. data/posts.json 是否已经更新。\n3. 浏览器是否需要强制刷新。\n4. 如果是附件问题，检查 public-assets/tools 目录是否有文件。\n5. 如果是页面空白，先执行本地构建命令查看报错。\n\n## 7. 本次结果\n\n本次发布流程已经提交。最终是否上线，以后台状态栏、GitHub Actions 绿色对勾、线上页面刷新后的内容为准。",
+      "contentFormat": "markdown",
+      "readingMinutes": 3,
+      "attachments": []
+    },
     {
       "title": "2026-11-17 文章发布记录",
       "slug": "auto-deploy-20261117022146-posts",
